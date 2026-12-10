@@ -84,7 +84,8 @@ definition(
     category: "Utility",
     iconUrl: "",
     iconX2Url: "",
-    iconX3Url: ""
+    iconX3Url: "",
+    importUrl: "https://raw.githubusercontent.com/JohnFLand/Inovelli-Blue-FW-updater-for-Hubitat/refs/heads/main/Zigbee_Driver_Exchange_Utility.groovy"
 )
 
 preferences {
