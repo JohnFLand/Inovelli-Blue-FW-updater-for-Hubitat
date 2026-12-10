@@ -1,7 +1,7 @@
 /**
  *  Zigbee Driver Exchange Utility
  *
- *  Version: 1.18
+ *  Version: 1.19
  *  Date: 2026-12-10
  *
  *  Purpose:
@@ -9,6 +9,15 @@
  *
  *      Update Firmware (on current OEM driver) -> wait up to N min or until the switch reports a new version
  *        -> Device -> Get Info -> poll/verify -> OEM/selected driver -> initialize/configure/refresh
+ *
+ *  v1.19:
+ *  - Restores the optional cleanup commands on the temporary Device driver (delete scheduled jobs,
+ *    child devices, current states, state variables). All default to OFF. They use new setting names,
+ *    so values saved by v1.15 and earlier are not picked up again.
+ *  - Adds an Operating profile selector that loads preset options:
+ *      Inovelli Blue Series firmware update + exchange, Other Zigbee firmware update + exchange,
+ *      Driver exchange only (generic commands), or Custom (no preset). Options can still be changed
+ *      after a preset is loaded; a button re-applies the preset.
  *
  *  v1.18:
  *  - New option (default on): a device whose switch-reported firmware already matches a target version
@@ -69,8 +78,8 @@ import groovy.json.JsonSlurper
 
 definition(
     name: "Zigbee Driver Exchange Utility",
-    namespace: "John Land",
-    author: "John Land",
+    namespace: "custom",
+    author: "Custom",
     description: "Update Zigbee (Inovelli Blue Series) firmware, wait for the new version, then exchange drivers through the built-in Device driver, run Get Info, restore and initialize the selected driver.",
     category: "Utility",
     iconUrl: "",
@@ -96,6 +105,22 @@ def mainPage() {
             """
         }
 
+        section("Operating Profile") {
+            input "appProfile", "enum",
+                title: "Operating profile",
+                description: "Selecting a profile loads its preset options below. You can still change any option afterwards.",
+                options: profileOptions(),
+                required: false,
+                submitOnChange: true
+            def applied = applyProfileIfChanged()
+            if (applied) paragraph "<span style='color:#2e7d32;'>Loaded the <b>${htmlEscape(profileOptions()[applied] ?: applied)}</b> preset.</span>"
+            def profileHelp = profileDescription(appProfile?.toString())
+            if (profileHelp) paragraph profileHelp
+            if (appProfile && appProfile != "custom") {
+                input "applyProfileBtn", "button", title: "Re-apply ${profileOptions()[appProfile] ?: appProfile} preset"
+            }
+        }
+
         section("Devices") {
             input "selectedDevices", "capability.*",
                 title: "Select devices to exchange",
@@ -108,7 +133,7 @@ def mainPage() {
         section("Driver Selection") {
             paragraph """
                 <div style='border:1px solid #ddd;background:#fafafa;border-radius:6px;padding:8px;'>
-                    v1.18 uses <code>/device/update</code> for Type changes and verifies each change with <code>/device/fullJson/[id]</code>
+                    v1.16 uses <code>/device/update</code> for Type changes and verifies each change with <code>/device/fullJson/[id]</code>
                     before Get Info or post-restore commands are allowed to run. Every device command uses the confirmed asynchronous JSON route:
                     <code>POST http://127.0.0.1:8080/device/runmethod</code> with <code>Content-Type: application/json</code>
                     and a body containing <code>id</code>, <code>method</code>, and <code>args</code>.
@@ -243,8 +268,25 @@ def mainPage() {
             }
         }
 
-        section("Get Info While Temporarily Using Device Driver") {
-            paragraph "While the temporary Device driver is active, the app runs Get Info only (no deletions). It then polls fresh Device Data and may fetch Device Detail HTML as a supplemental verification source; that server-side fetch does not run browser JavaScript."
+        section("Cleanup and Get Info While Temporarily Using Device Driver") {
+            paragraph "Optional cleanup commands run first (all off by default), then Get Info runs as the final temporary Device-driver command. The app polls fresh Device Data and may fetch Device Detail HTML as a supplemental verification source; that server-side fetch does not run browser JavaScript."
+
+            input "cleanupScheduledJobsOpt", "bool",
+                title: "Delete scheduled jobs",
+                defaultValue: false
+
+            input "cleanupChildDevicesOpt", "bool",
+                title: "Delete child devices",
+                description: "Dangerous: rules, dashboards and apps that use those child devices will break. Leave off unless you are sure.",
+                defaultValue: false
+
+            input "cleanupCurrentStatesOpt", "bool",
+                title: "Delete current states / attributes",
+                defaultValue: false
+
+            input "cleanupStateVariablesOpt", "bool",
+                title: "Delete driver state variables",
+                defaultValue: false
 
             input "getInfoVerificationMode", "enum",
                 title: "Get Info verification",
@@ -443,6 +485,10 @@ def installed() {
 def updated() {
     state.appInstalled = true
     log.info "Updated ${app.name}"
+    // v1.19: legacy cleanup settings (default ON in v1.15) are replaced by new, default-OFF settings.
+    ["deleteScheduledJobsOpt", "deleteChildDevicesOpt", "deleteCurrentStatesOpt", "deleteStateVariablesOpt"].each {
+        if (settings?.containsKey(it)) app.removeSetting(it)
+    }
     initialize()
 }
 
@@ -465,6 +511,9 @@ def appButtonHandler(btn) {
             break
         case "clearBtn":
             clearDriverExchangeStatus()
+            break
+        case "applyProfileBtn":
+            if (appProfile && appProfile != "custom") applyProfilePreset(appProfile.toString())
             break
         default:
             log.warn "Unknown button: ${btn}"
@@ -852,6 +901,12 @@ def startDriverExchangeQueue() {
         expectedDueAtMs: null,
         expectedDescription: null,
         stopOnFirstFailure: stopOnFirstFailure != false,
+        cleanupOptions: [
+            scheduledJobs: cleanupScheduledJobsOpt == true,
+            childDevices: cleanupChildDevicesOpt == true,
+            currentStates: cleanupCurrentStatesOpt == true,
+            stateVariables: cleanupStateVariablesOpt == true
+        ],
         postOptions: [
             configureAll: runConfigureOpt != false,
             configureNoArg: runConfigureNoArgOpt == true,
@@ -975,7 +1030,7 @@ def driverExchangeNextDevice() {
             result.phase = "done"
             result.completedAt = nowFormatted()
             result.completedAtMs = now()
-            result.message = "Would ${fwPlan}; then change '${result.name}' [${id}] from '${result.originalDriver}' to '${q.genericDriver}', verify it, run Get Info, apply the selected Get Info verification, restore '${result.targetDriver}', verify it, then submit selected post-restore commands."
+            result.message = "Would ${fwPlan}; then change '${result.name}' [${id}] from '${result.originalDriver}' to '${q.genericDriver}', verify it, run ${cleanupPlanText(q)}Get Info, apply the selected Get Info verification, restore '${result.targetDriver}', verify it, then submit selected post-restore commands."
             q.results[id] = result
             state.driverExchange = q
             log.info "Dry run ${idx + 1}/${order.size()}: ${result.name} [${id}]: firmware ${firmwareSummary(result.firmwareBefore as Map)}; ${result.firmwareStatus}"
@@ -1357,7 +1412,7 @@ def driverExchangeCleanupPhase() {
         q.fingerprintGetInfoAttempts = 0
         q.activeCommandQueue = buildCleanupCommandQueue(q)
         q.message = q.activeCommandQueue ?
-            "Temporary Device Type verified. Running Get Info through the asynchronous JSON loopback command route." :
+            "Temporary Device Type verified. Running ${q.activeCommandQueue.size() > 1 ? (q.activeCommandQueue.size() - 1) + ' cleanup command(s), then ' : ''}Get Info through the asynchronous JSON loopback command route." :
             "Temporary Device Type verified. No Get Info command queued; restoring the target driver."
         result.message = q.message
         q.results[id] = result
@@ -1405,7 +1460,9 @@ def driverExchangeCleanupCommandStep() {
                 // normal there. Also accept Device Data that agrees with the version the switch reported.
                 def fwSig = readFirmwareSignature(id)
                 def swBuild = firmwareField(fwSig, "softwareBuild")
-                def fwVer = firmwareField(fwSig, "fwVersion") ?: firmwareField(fwSig, "firmwareVersion")
+                // If cleanup deleted the driver's state, fall back to the version captured in the firmware phase.
+                def fwVer = firmwareField(fwSig, "fwVersion") ?: firmwareField(fwSig, "firmwareVersion") ?:
+                    firmwareField(result.firmwareLatest as Map, "fwVersion") ?: firmwareField(result.firmwareBefore as Map, "fwVersion")
                 boolean fwConsistent = swBuild != null && fwVer != null && normalizeFirmwareValue(swBuild) == normalizeFirmwareValue(fwVer)
                 verified = dataChanged || fwConsistent
                 if (!dataChanged && fwConsistent) {
@@ -1516,7 +1573,7 @@ def driverExchangeCleanupCommandStep() {
     }
 
     def spec = queue[idx] ?: [:]
-    result.status = "Running Get Info"
+    result.status = spec.cmd?.toString() == "getInfo" ? "Running Get Info" : "Running cleanup"
     result.message = "Submitting Get Info command ${idx + 1}/${queue.size()}: ${spec.display ?: spec.cmd}."
     q.results[id] = result
     q = markExchangeProgress(q, result.message)
@@ -1681,7 +1738,7 @@ def driverExchangeFinalizeDevice() {
     def postErrors = result.postRestoreErrors ?: []
     if (cleanupErrors) {
         def failedNames = cleanupErrors.collect { it.command }
-        failCurrentDevice(q, id, "Original driver was restored and verified, but Get Info or its verification failed: ${failedNames.join(', ')}")
+        failCurrentDevice(q, id, "Original driver was restored and verified, but a cleanup/Get Info step or its verification failed: ${failedNames.join(', ')}")
         return
     }
 
@@ -2373,9 +2430,14 @@ def parseNamedInputs(String formHtml) {
 // -----------------------------------------------------------------------------
 
 def buildCleanupCommandQueue(Map q) {
-    // v1.16: the temporary Device-driver step is Get Info only (no deletions). Get Info stays the
-    // last entry so the strict-mode retry logic ("re-run the final command") still applies.
+    // Optional deletions (all default OFF since v1.19), then Get Info. Get Info must stay last: it
+    // repopulates fingerprint Device Data, and the strict-mode retry re-runs only the final command.
     def queue = []
+    def options = q?.cleanupOptions ?: [:]
+    if (options.scheduledJobs == true) queue << [cmd: "deleteAllScheduledJobs", args: [], argTypes: [], display: "deleteAllScheduledJobs"]
+    if (options.childDevices == true) queue << [cmd: "deleteAllChildDevices", args: [], argTypes: [], display: "deleteAllChildDevices"]
+    if (options.currentStates == true) queue << [cmd: "deleteAllCurrentStates", args: [], argTypes: [], display: "deleteAllCurrentStates"]
+    if (options.stateVariables == true) queue << [cmd: "deleteAllStates", args: [], argTypes: [], display: "deleteAllStates"]
     queue << [
         cmd: "getInfo",
         args: [],
@@ -2632,8 +2694,8 @@ def recordAsyncCommandResult(boolean success, Map pending, String errorText = nu
         if (phase == "cleanup") {
             result.cleanupErrors = result.cleanupErrors ?: []
             result.cleanupErrors << [command: display, error: msg]
-            result.warnings = (result.warnings ?: []) + ["Get Info warning: ${display}: ${msg}"]
-            log.warn "Get Info command failed for ${result.name} [${id}]: ${display}: ${msg}"
+            result.warnings = (result.warnings ?: []) + ["Cleanup/Get Info warning: ${display}: ${msg}"]
+            log.warn "Cleanup/Get Info command failed for ${result.name} [${id}]: ${display}: ${msg}"
         } else {
             result.postRestoreErrors = result.postRestoreErrors ?: []
             result.postRestoreErrors << [command: display, error: msg]
@@ -2996,7 +3058,7 @@ def renderReadinessHtml() {
     html << "<div><b>Temporary driver:</b> ${htmlEscape(genericDeviceDriverName ?: 'Device')}</div>"
     html << "<div><b>Restore:</b> ${htmlEscape((restoreMode ?: 'original') == 'original' ? 'Original detected driver per device' : (targetDriverName ?: ''))}</div>"
     def verifyModeText = [accepted: 'command accepted; warn if no visible data change', changed: 'require a Device Data change, or softwareBuild = switch-reported fwVersion', inClusters: 'require In Clusters'][(getInfoVerificationMode ?: 'accepted').toString()] ?: (getInfoVerificationMode ?: 'accepted')
-    html << "<div><b>Temporary-driver step:</b> Get Info only; Device Detail HTML is fetched after Type changes and Get Info; verification=${htmlEscape(verifyModeText)}; poll every ${safeInt(getInfoPollSeconds, 2)}s for up to ${safeInt(getInfoSettleSeconds, 15)}s per attempt</div>"
+    html << "<div><b>Temporary-driver step:</b> ${htmlEscape(readinessCleanupText())}Get Info; Device Detail HTML is fetched after Type changes and Get Info; verification=${htmlEscape(verifyModeText)}; poll every ${safeInt(getInfoPollSeconds, 2)}s for up to ${safeInt(getInfoSettleSeconds, 15)}s per attempt</div>"
     def post = []
     if (runInitializeOpt != false) post << 'initialize()'
     if (runConfigureOpt != false) post << 'configure(All)'
@@ -3064,7 +3126,7 @@ def renderStatusHtml(boolean compact = false) {
                         <th>Original</th>
                         <th>Target</th>
                         <th>Firmware</th>
-                        <th>Get Info</th>
+                        <th>Cleanup / Get Info</th>
                         <th>Post-Restore</th>
                         <th>Message / Warnings</th>
                     </tr>
@@ -3198,6 +3260,123 @@ def formatDuration(ms) {
     if (h > 0L) return "${h}h ${m}m"
     if (m > 0L) return "${m}m ${sec}s"
     return "${sec}s"
+}
+
+// -----------------------------------------------------------------------------
+// Operating profiles
+// -----------------------------------------------------------------------------
+
+def profileOptions() {
+    return [
+        "inovelli": "Inovelli Blue Series: firmware update + driver exchange",
+        "otherZigbee": "Other Zigbee: firmware update + driver exchange",
+        "exchangeOnly": "Driver exchange only (no firmware, generic commands)",
+        "custom": "Custom (no preset; keep my settings)"
+    ]
+}
+
+def profileDescription(String profile) {
+    switch (profile) {
+        case "inovelli":
+            return "Firmware update with refresh() version probing and early completion detection; Get Info 'changed' verification; post-restore initialize() → configure(All) → refresh(All). Cleanup off. Enter your target firmware version below to skip current switches."
+        case "otherZigbee":
+            return "Firmware update without probing (most non-Inovelli drivers do not store the running version, so expect the full maximum wait); Get Info 'accepted' verification; post-restore configure() → refresh(). Cleanup off. Target skipping compares against Hubitat's softwareBuild Device Data."
+        case "exchangeOnly":
+            return "No firmware step. Device → Get Info → restore, then configure() → refresh(). Get Info 'accepted' verification. Cleanup off (turn individual deletions on if needed)."
+        case "custom":
+            return "No preset is applied; every option keeps its current value."
+        default:
+            return null
+    }
+}
+
+def profilePresets() {
+    def common = [
+        cleanupScheduledJobsOpt: [type: "bool", value: false],
+        cleanupChildDevicesOpt: [type: "bool", value: false],
+        cleanupCurrentStatesOpt: [type: "bool", value: false],
+        cleanupStateVariablesOpt: [type: "bool", value: false],
+        continueIfFirmwareCommandFails: [type: "bool", value: false],
+        skipWholeCycleAtTarget: [type: "bool", value: true],
+        firmwareMaxWaitMinutes: [type: "number", value: 30],
+        firmwarePollSeconds: [type: "number", value: 30],
+        firmwarePostUpdateSettleSeconds: [type: "number", value: 90]
+    ]
+    return [
+        inovelli: common + [
+            runFirmwareUpdateOpt: [type: "bool", value: true],
+            firmwareProbeOpt: [type: "bool", value: true],
+            firmwareProbeIntervalMinutes: [type: "number", value: 5],
+            firmwareMinWaitMinutes: [type: "number", value: 3],
+            getInfoVerificationMode: [type: "enum", value: "changed"],
+            runInitializeOpt: [type: "bool", value: true],
+            runConfigureOpt: [type: "bool", value: true],
+            runConfigureNoArgOpt: [type: "bool", value: false],
+            runRefreshAllOpt: [type: "bool", value: true],
+            runRefreshOpt: [type: "bool", value: false]
+        ],
+        otherZigbee: common + [
+            runFirmwareUpdateOpt: [type: "bool", value: true],
+            firmwareProbeOpt: [type: "bool", value: false],
+            firmwareMinWaitMinutes: [type: "number", value: 5],
+            getInfoVerificationMode: [type: "enum", value: "accepted"],
+            runInitializeOpt: [type: "bool", value: false],
+            runConfigureOpt: [type: "bool", value: false],
+            runConfigureNoArgOpt: [type: "bool", value: true],
+            runRefreshAllOpt: [type: "bool", value: false],
+            runRefreshOpt: [type: "bool", value: true]
+        ],
+        exchangeOnly: common + [
+            runFirmwareUpdateOpt: [type: "bool", value: false],
+            getInfoVerificationMode: [type: "enum", value: "accepted"],
+            runInitializeOpt: [type: "bool", value: false],
+            runConfigureOpt: [type: "bool", value: false],
+            runConfigureNoArgOpt: [type: "bool", value: true],
+            runRefreshAllOpt: [type: "bool", value: false],
+            runRefreshOpt: [type: "bool", value: true]
+        ]
+    ]
+}
+
+def applyProfilePreset(String profile) {
+    def preset = profilePresets()[profile]
+    if (!preset) return false
+    preset.each { name, spec ->
+        app.updateSetting(name.toString(), [type: spec.type, value: spec.value])
+    }
+    state.appliedProfile = profile
+    log.info "Applied operating profile preset '${profile}' (${preset.size()} options)."
+    return true
+}
+
+// Applies a preset only when the selection changes, so later manual edits are kept.
+def applyProfileIfChanged() {
+    def profile = appProfile?.toString()
+    if (!profile || profile == state.appliedProfile?.toString()) return null
+    if (profile == "custom") {
+        state.appliedProfile = profile
+        return null
+    }
+    return applyProfilePreset(profile) ? profile : null
+}
+
+def cleanupPlanText(Map q) {
+    def o = q?.cleanupOptions ?: [:]
+    def names = []
+    if (o.scheduledJobs == true) names << "deleteAllScheduledJobs"
+    if (o.childDevices == true) names << "deleteAllChildDevices"
+    if (o.currentStates == true) names << "deleteAllCurrentStates"
+    if (o.stateVariables == true) names << "deleteAllStates"
+    return names ? names.join(", ") + ", then " : ""
+}
+
+def readinessCleanupText() {
+    def names = []
+    if (cleanupScheduledJobsOpt == true) names << "delete scheduled jobs"
+    if (cleanupChildDevicesOpt == true) names << "delete child devices"
+    if (cleanupCurrentStatesOpt == true) names << "delete current states"
+    if (cleanupStateVariablesOpt == true) names << "delete state variables"
+    return names ? names.join(", ") + ", then " : "no cleanup; "
 }
 
 def nowFormatted() {
