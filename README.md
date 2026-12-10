@@ -116,6 +116,21 @@ The strict modes (`changed`, `inClusters`) retry Get Info up to the configured n
 
 `initialize()`, `configure(All)`, `configure()`, `refresh(All)` and `refresh()` can each be turned on or off. They run in that order, spaced apart. `configure(All)` and `refresh(All)` are sent with typed ENUM arguments, as the Device Detail page does.
 
+What each command does in the Inovelli Blue Series driver:
+
+| Command | What it does |
+|---|---|
+| `initialize()` | Clears the driver's saved state (keeping group bindings), then runs `refresh()`. |
+| `configure()` | Re-binds the switch's reporting to the hub, then runs `refresh()`. **Doesn't write any settings.** |
+| `configure(All)` | Re-binds reporting, then writes **every** user-settable parameter to the switch: your saved Preferences value, or the driver default where none is saved. Overwrites settings changed at the switch itself. The heaviest command in the cycle. |
+| `refresh()` | Read-only. Reads model, firmware version/date, key parameters, read-only parameters and the ones you've set. |
+| `refresh(All)` | Read-only. Same as `refresh()`, but reads **every** parameter back. |
+
+Recommended set: `initialize()` → `configure(All)` → `refresh(All)`. `refresh()` after `refresh(All)` adds nothing. To keep settings changed at the switch, use `configure()` instead of `configure(All)`.
+
+> [!CAUTION]
+> The driver also offers `configure(Default)`, which erases saved Preferences and writes factory defaults to every parameter. The app never sends it.
+
 ### Timing and safety
 
 | Setting | Default |
