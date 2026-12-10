@@ -270,6 +270,7 @@ The readiness panel shows the worst case (maximum wait plus exchange time per de
 
 | Version | Changes |
 |---|---|
+| 1.21 | Fixes the queue stopping with "no currentDeviceId in firmware prep phase" (queue status now kept in `atomicState`, so live-status redraws can't overwrite it). Stop/cancel record the end time. Status header counts devices skipped at target. |
 | 1.20 | Live status updates on the main and status pages (Hubitat 2.3.7.114+), with per-device, every-step or off settings. |
 | 1.19 | Optional cleanup commands restored (all off by default, new setting names so old saved values are ignored). Operating profile selector with presets for Inovelli, other Zigbee and exchange-only runs. |
 | 1.18 | Skip the whole cycle for devices already at the target version (optional). Per-device cycle time, firmware update time and total elapsed time on the status page. |
