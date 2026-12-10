@@ -1,7 +1,7 @@
 /**
  *  Zigbee Driver Exchange Utility
  *
- *  Version: 1.19
+ *  Version: 1.20
  *  Date: 2026-12-10
  *
  *  Purpose:
@@ -9,6 +9,12 @@
  *
  *      Update Firmware (on current OEM driver) -> wait up to N min or until the switch reports a new version
  *        -> Device -> Get Info -> poll/verify -> OEM/selected driver -> initialize/configure/refresh
+ *
+ *  v1.20:
+ *  - Live status updates (Hubitat 2.3.7.114+). The status blocks on the main and status pages are tagged
+ *    for Hubitat's server-side live update (ssr-location-state-<event>). The app sends a location event
+ *    when a device starts, finishes, fails or is skipped (or on every step, if selected), and Hubitat
+ *    calls processServerSideRender() to swap in a fresh status block without reloading the page.
  *
  *  v1.19:
  *  - Restores the optional cleanup commands on the temporary Device driver (delete scheduled jobs,
@@ -78,8 +84,8 @@ import groovy.json.JsonSlurper
 
 definition(
     name: "Zigbee Driver Exchange Utility",
-    namespace: "custom",
-    author: "Custom",
+    namespace: "JohnFLand",
+    author: "John Land",
     description: "Update Zigbee (Inovelli Blue Series) firmware, wait for the new version, then exchange drivers through the built-in Device driver, run Get Info, restore and initialize the selected driver.",
     category: "Utility",
     iconUrl: "",
@@ -418,9 +424,22 @@ def mainPage() {
                 defaultValue: false
         }
 
+        section("Live Status") {
+            input "liveStatusMode", "enum",
+                title: "Live status updates",
+                description: "Needs Hubitat 2.3.7.114 or newer. Each update is a location event named ${liveStatusEventName()}, visible in the Location event log.",
+                options: [
+                    "device": "When each device starts, finishes, fails or is skipped (about 2 events per device)",
+                    "step": "On every step, including firmware-wait polls (live timers; many more events)",
+                    "off": "Off (use Refresh Status Page)"
+                ],
+                defaultValue: "device",
+                required: false
+        }
+
         section("Run") {
             if (state.driverExchange?.running) {
-                paragraph renderStatusHtml(true)
+                paragraph liveStatusHtml(true)
                 input "resumeBtn", "button", title: "Resume / Kick Stalled Queue"
                 input "cancelBtn", "button", title: "Cancel Running Queue"
             } else if (state.appInstalled != true) {
@@ -453,7 +472,7 @@ def mainPage() {
 def statusPage() {
     dynamicPage(name: "statusPage", title: "Zigbee Driver Exchange Status", install: false, uninstall: false) {
         section("Status") {
-            paragraph renderStatusHtml(false)
+            paragraph liveStatusHtml(false)
         }
 
         section("Actions") {
@@ -573,6 +592,7 @@ def scheduleExchangeStep(Map q, int delaySeconds, String handler, String descrip
     state.driverExchange = q
     runIn(delay, handler)
     scheduleDriverExchangeWatchdog()
+    publishLiveStatus(q.expectedDescription?.toString() ?: handler, true)
 }
 
 def beginExchangeHandler(String handler) {
@@ -922,6 +942,7 @@ def startDriverExchangeQueue() {
     def queueText = order.collect { did -> "${names[did]} [${did}]" }.join(" | ")
     log.warn "${state.driverExchange.message} Devices=${order.size()}; Queue=${queueText}; Firmware=${state.driverExchange.firmwareEnabled ? 'updateFirmware, max ' + state.driverExchange.firmwareMaxWaitMinutes + ' min, probe=' + state.driverExchange.firmwareProbe + ', targets=' + state.driverExchange.firmwareTargets : 'skipped'}; Generic='${genericName}' [${genericSpec.id}/${genericSpec.readableType}]; RestoreMode=${state.driverExchange.targetMode}; CommandTransport=ASYNC_JSON_LOOPBACK ${commandBaseUrl}"
     scheduleDriverExchangeWatchdog()
+    publishLiveStatus("Queue started (${order.size()} device(s))")
 
     // Begin the first phase synchronously. This both avoids an unnecessary initial scheduler
     // dependency and produces an immediate log entry. All later settle/spacing phases still use
@@ -941,6 +962,7 @@ def cancelDriverExchangeQueue() {
     q.message = "Queue cancelled. If a device was mid-exchange, manually verify its current Type."
     state.driverExchange = q
     log.warn q.message
+    publishLiveStatus("Queue cancelled")
 }
 
 def clearDriverExchangeStatus() {
@@ -997,6 +1019,7 @@ def driverExchangeNextDevice() {
     q.results = q.results ?: [:]
     q.results[id] = result
     state.driverExchange = q
+    if (!q.dryRun) publishLiveStatus("Started ${idx + 1}/${order.size()}: ${result.name}")
 
     try {
         if (!result.targetDriver) {
@@ -1781,6 +1804,8 @@ def advanceToNextDevice(q, Integer delayOverride = null) {
     if (q.index >= (q.order ?: []).size()) {
         finishDriverExchangeQueue(q)
     } else {
+        def doneResult = q.results?.get(q.order[idx]?.toString()) ?: [:]
+        if (!q.dryRun) publishLiveStatus("${doneResult.status ?: 'Finished'} ${idx + 1}/${(q.order ?: []).size()}: ${doneResult.name ?: ''}")
         scheduleExchangeStep(q, delayOverride != null ? Math.max(1, delayOverride) : safeInt(q.betweenDeviceSeconds, 20, 5, 600), "driverExchangeNextDevice", "start next device")
     }
 }
@@ -1812,6 +1837,7 @@ def failCurrentDevice(q, id, message) {
         state.driverExchange = q
         unscheduleAllExchangeHandlers()
         clearPendingDeviceCommand()
+        publishLiveStatus("Stopped on failure")
     } else {
         advanceToNextDevice(q)
     }
@@ -1844,6 +1870,7 @@ def finishDriverExchangeQueue(q = null) {
 
     state.driverExchange = q
     log.warn q.message
+    publishLiveStatus(q.dryRun ? "Dry run complete" : "Queue complete")
 }
 
 // -----------------------------------------------------------------------------
@@ -3033,6 +3060,50 @@ def isScalarValue(v) {
 // -----------------------------------------------------------------------------
 // UI / rendering
 // -----------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------
+// Live status (Hubitat server-side live update, firmware 2.3.7.114+)
+// -----------------------------------------------------------------------------
+
+def liveStatusEventName() {
+    return "zdeuStatus${app.id}"
+}
+
+// Wraps the status block in an element Hubitat re-renders when the app's location event fires.
+def liveStatusHtml(boolean compact) {
+    def mode = (liveStatusMode ?: "device").toString()
+    def inner = renderStatusHtml(compact)
+    if (mode == "off") return inner
+    def elementId = compact ? "zdeu-status-compact" : "zdeu-status-full"
+    return "<div id='${elementId}' class='ssr-location-state-${liveStatusEventName()}'>${inner}</div>"
+}
+
+// Called by Hubitat for each element tagged ssr-location-state-<event> when that event fires.
+String processServerSideRender(Map event) {
+    boolean compact = event?.elementId?.toString()?.contains("compact") ?: false
+    try {
+        return renderStatusHtml(compact)
+    } catch (Exception e) {
+        log.warn "Live status render failed: ${e.message}"
+        return "<p>Status temporarily unavailable; use Refresh Status Page.</p>"
+    }
+}
+
+def publishLiveStatus(String reason, boolean stepLevel = false) {
+    def mode = (liveStatusMode ?: "device").toString()
+    if (mode == "off") return
+    if (stepLevel && mode != "step") return
+    try {
+        sendLocationEvent(
+            name: liveStatusEventName(),
+            value: (reason ?: "update").take(200),
+            descriptionText: "${app.label ?: app.name}: ${reason ?: 'status update'}",
+            isStateChange: true
+        )
+    } catch (Exception e) {
+        if (enableDebugLogging) log.debug "Live status event failed: ${e.message}"
+    }
+}
 
 def renderReadinessHtml() {
     def devices = selectedDeviceList()
