@@ -5,9 +5,11 @@ A Hubitat Elevation user app that batch-updates firmware on Inovelli Blue Series
 ```
 updateFirmware (on the current OEM driver)
   → wait until the switch reports a new firmware version (or a maximum wait expires)
-  → change Type to the built-in "Device" driver → Get Info → poll/verify
+  → change Type to the built-in "Device" driver → optional cleanup → Get Info → poll/verify
   → restore the original (or a specified) driver → initialize / configure(All) / refresh(All) / refresh
 ```
+
+With the firmware step turned off, it is a general-purpose Zigbee driver exchange utility.
 
 It is meant to replace a long manual process: clicking **Update Firmware**, waiting, swapping drivers, clicking **Get Info**, swapping back and clicking **Configure** and **Refresh**, repeated across dozens of switches.
 
@@ -24,9 +26,11 @@ It is meant to replace a long manual process: clicking **Update Firmware**, wait
 
 ## Features
 
+- **Operating profiles.** One selector loads preset options for Inovelli Blue Series firmware updates, other Zigbee firmware updates, or a driver exchange only.
 - **Firmware first, on the OEM driver.** Sends `updateFirmware()` through the device's current driver. The Inovelli Blue Series drivers expose this command.
 - **Detects completion.** The Inovelli driver re-reads the running firmware version (`fwVersion`/`fwDate`) only when `refresh()` runs. During the wait, the app sends a `refresh()` probe at a set interval and watches the version the switch reports. A changed version ends the wait early.
 - **Target-version skipping.** Enter a target such as `3.07`. Devices already on it can skip the whole cycle, or only the firmware step.
+- **Optional cleanup** on the temporary driver: delete scheduled jobs, child devices, current states and/or state variables. All off by default.
 - **Verified Type changes.** After each driver change, the app reads back the device's `deviceTypeId` and checks it. Get Info and post-restore commands won't run unless the expected driver is confirmed.
 - **Get Info verification modes**, from lenient to strict (see [Configuration](#configuration)).
 - **Status page** with per-device cycle time, firmware update time, before/after firmware fields, commands run and warnings.
@@ -51,11 +55,26 @@ To upgrade, paste the new version over the existing app code and click **Save**.
 
 ## Quick start
 
-1. Select **one** test device.
+1. Choose an **Operating profile** (see below) and select **one** test device.
 2. Leave **Dry run only** on and click **Start Dry Run**. Open the status page and check that the **Firmware** column shows `fwVersion=…`.
 3. Enter the current firmware version in **Optional target firmware version(s)** (for example `3.07`).
 4. Turn **Dry run only** off, type `EXCHANGE` in the confirmation box and click **START DRIVER EXCHANGE**.
 5. When the test device completes cleanly, select the rest of the batch. Put switches closest to the hub first, so later updates can route through switches that are already updated.
+
+## Operating profiles
+
+Choosing a profile loads its preset options. You can change any option afterwards, and those edits are kept until you pick a different profile or click **Re-apply … preset**. Target firmware versions, devices, timing and Hub Security settings aren't touched by presets.
+
+| Option | Inovelli Blue Series | Other Zigbee | Driver exchange only |
+|---|---|---|---|
+| Firmware update | On | On | Off |
+| `refresh()` version probing | On, every 5 min | Off | — |
+| Skip whole cycle at target | On | On | — |
+| Cleanup deletions | Off | Off | Off |
+| Get Info verification | `changed` | `accepted` | `accepted` |
+| Post-restore commands | `initialize()` → `configure(All)` → `refresh(All)` | `configure()` → `refresh()` | `configure()` → `refresh()` |
+
+**Custom** applies nothing and keeps every option as it is.
 
 ## How firmware detection works
 
@@ -93,6 +112,17 @@ Detection is only as fast as the probe interval. With the default 5-minute probe
 | Skip the whole cycle for devices already at a target version | On | Off = skip only `updateFirmware` and still run the exchange. |
 | Continue if `updateFirmware()` is rejected | Off | Off = a rejected command fails the device. |
 
+### Cleanup (optional, all off by default)
+
+Runs on the temporary Device driver, before Get Info.
+
+| Setting | Command | Notes |
+|---|---|---|
+| Delete scheduled jobs | `deleteAllScheduledJobs` | |
+| Delete child devices | `deleteAllChildDevices` | **Dangerous.** Rules, dashboards and apps that use the child devices will break. |
+| Delete current states / attributes | `deleteAllCurrentStates` | |
+| Delete driver state variables | `deleteAllStates` | On Inovelli devices this also removes `fwVersion` until the post-restore `refresh()` reads it again. |
+
 ### Driver selection
 
 | Setting | Default | Notes |
@@ -126,7 +156,14 @@ What each command does in the Inovelli Blue Series driver:
 | `refresh()` | Read-only. Reads model, firmware version/date, key parameters, read-only parameters and the ones you've set. |
 | `refresh(All)` | Read-only. Same as `refresh()`, but reads **every** parameter back. |
 
-Recommended set: `initialize()` → `configure(All)` → `refresh(All)`. `refresh()` after `refresh(All)` adds nothing. To keep settings changed at the switch, use `configure()` instead of `configure(All)`.
+Recommended set for Inovelli: `initialize()` → `configure(All)` → `refresh(All)`. `refresh()` after `refresh(All)` adds nothing. To keep settings changed at the switch, use `configure()` instead of `configure(All)`.
+
+#### Pick commands that match the driver
+
+The `All` option belongs to the Inovelli drivers. On a driver whose `configure`/`refresh` take no option, `configure(All)` and `refresh(All)` fail. The app records those failures as post-restore warnings, not device failures, but the commands do nothing. Likewise, many drivers have no `initialize()`.
+
+- **Inovelli Blue Series:** `initialize()`, `configure(All)` (or `configure()`), `refresh(All)`.
+- **Other drivers:** check the device page's command list. Typically use `configure()` and `refresh()` only.
 
 > [!CAUTION]
 > The driver also offers `configure(Default)`, which erases saved Preferences and writes factory defaults to every parameter. The app never sends it.
@@ -145,6 +182,18 @@ Recommended set: `initialize()` → `configure(All)` → `refresh(All)`. `refres
 | Dry run only | On |
 
 For long overnight runs, consider turning **Stop queue on first device failure** off. A failed device is then flagged in the status table, and the rest of the batch keeps going.
+
+## Firmware on non-Inovelli devices
+
+The firmware step works on any Zigbee device whose current driver has an `updateFirmware` command, as long as Hubitat has a newer image for it. Caveats:
+
+- **Usually no early completion.** Early detection relies on the Inovelli driver re-reading the running firmware into `fwVersion` when `refresh()` runs. Most other drivers don't store it, so the app falls back to Hubitat's `softwareBuild` Device Data. It's unclear whether the hub updates that field before a Get Info, so expect most non-Inovelli devices to wait the full maximum. Get Info then shows the firmware actually running.
+- **Target skipping uses `softwareBuild`.** Enter the target exactly as the device page shows it under Device Data.
+- **Set the maximum wait** to roughly how long one manual update takes on that device type.
+- **Not for battery devices.** Sleepy sensors and remotes update very slowly and don't answer `refresh()` probes.
+- **Not for Z-Wave.** Z-Wave firmware goes through Hubitat's separate Z-Wave firmware updater.
+
+Run Inovelli switches and other devices as separate batches, using the matching profile for each.
 
 ## Status page
 
@@ -183,6 +232,7 @@ The readiness panel shows the worst case (maximum wait plus exchange time per de
 | Firmware column shows only `softwareBuild`, no `fwVersion` | The driver's state isn't visible in `/device/fullJson`, or the probe failed. Detection falls back to `softwareBuild`, which some users have seen show a new version when the switch didn't actually update. Check the hub logs. |
 | Every device waits the full maximum | No newer image is available, or probing is off. Set a target version so already-current devices skip. |
 | `updateFirmware was rejected` | The current driver has no `updateFirmware` command, or the hub refused it. The device stays on its original driver. |
+| Post-restore warning on `configure(All)` / `refresh(All)` / `initialize()` | The driver doesn't support that command or option. Use `configure()` / `refresh()` (see [Pick commands that match the driver](#pick-commands-that-match-the-driver)). |
 | Get Info verification failed on an already-current device | Fixed in v1.17. Use `accepted` mode, or update the app. |
 | `Could not resolve temporary driver 'Device'` | Turn on catalog logging, find the Device driver's ID in the logs and enter it as the override. |
 | Start button missing | Click **Done**, reopen the app. |
@@ -191,9 +241,10 @@ The readiness panel shows the worst case (maximum wait plus exchange time per de
 
 | Version | Changes |
 |---|---|
+| 1.19 | Optional cleanup commands restored (all off by default, new setting names so old saved values are ignored). Operating profile selector with presets for Inovelli, other Zigbee and exchange-only runs. |
 | 1.18 | Skip the whole cycle for devices already at the target version (optional). Per-device cycle time, firmware update time and total elapsed time on the status page. |
 | 1.17 | Get Info `changed` verification accepts `softwareBuild` matching the switch-reported `fwVersion`, so devices already on current firmware no longer fail. |
-| 1.16 | Firmware update phase with `refresh()` probing, early completion detection, target-version skipping and firmware info in dry run. Temporary-driver step reduced to Get Info only (no deletions). |
+| 1.16 | Firmware update phase with `refresh()` probing, early completion detection, target-version skipping and firmware info in dry run. Cleanup deletions removed (restored as options in 1.19). |
 | 1.15 | Fast-callback race fix, queue watchdog, Resume button and per-command progress messages. |
 
 ## Disclaimer
